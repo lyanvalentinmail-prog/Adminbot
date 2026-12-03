@@ -19,9 +19,12 @@ export function mediaTypeOf(content: any, type: string): string | null {
             return 'photo';
         case 'videoMessage':
             return content?.videoMessage?.gifPlayback ? 'gif' : 'video';
+        case 'ptvMessage':
+            return 'video';
         case 'audioMessage':
             return content?.audioMessage?.ptt ? 'voice' : 'audio';
         case 'stickerMessage':
+        case 'stickerPackMessage':
             return 'sticker';
         case 'documentMessage':
             return 'document';
@@ -41,6 +44,7 @@ export function extractText(content: any, type: string): string {
             return String(msg?.text || '');
         case 'imageMessage':
         case 'videoMessage':
+        case 'ptvMessage':
         case 'documentMessage':
             return String(msg?.caption || '');
         case 'buttonsResponseMessage':

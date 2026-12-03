@@ -27,6 +27,7 @@ const { parseDuration, splitDuration, formatDuration, invalidateGroupMeta, extra
 const { hasLink, countMentions, looksLikeBot, ACTION_NAMES } = await import('#mod');
 const { formatTemplate, runSchedulerTick, onParticipantsUpdate } = await import('#events');
 const { rememberMessage, clearMessageStore } = await import('#msgstore');
+const { ingestHistory } = await import('../lib/history.ts');
 const { CATEGORIES, findCategory, commandsOf, commandLine, usedCategories } = await import('#menu');
 
 let passed = 0;
@@ -686,6 +687,223 @@ await test('.setgroup off devuelve todo a cada grupo', async () => {
     assert.equal(kicks(sock).at(-1)!.jid, G1);
     resetSettings();
     saveSettings({ owners: ['59899111111'] });
+});
+
+// ───────────────────────── bloqueos e historial ─────────────────────────
+
+console.log('\nBloqueos e historial');
+
+const mediaSamples: Record<string, any> = {
+    sticker: { stickerMessage: { fileSha256: Buffer.from('sticker'), mimetype: 'image/webp' } },
+    photo: { imageMessage: { mimetype: 'image/jpeg' } },
+    video: { videoMessage: { mimetype: 'video/mp4' } },
+    gif: { videoMessage: { mimetype: 'video/mp4', gifPlayback: true } },
+    audio: { audioMessage: { mimetype: 'audio/mpeg' } },
+    voice: { audioMessage: { mimetype: 'audio/ogg', ptt: true } },
+    document: { documentMessage: { mimetype: 'application/pdf', fileName: 'test.pdf' } }
+};
+
+await test('.locks bloquea todos los tipos multimedia anteriores y nuevos; .unlocks los libera', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1);
+    clearMessageStore();
+    saveSettings({ groups: { command: { jid: '', name: '' }, admin: { jid: '', name: '' } } });
+    const old: any[] = [];
+    for (const content of Object.values(mediaSamples)) {
+        const m = await smsg(sock, rawMessage(MEMBER, content));
+        rememberMessage(m);
+        old.push(m);
+    }
+    const adminMessage = await smsg(sock, rawMessage(ADMIN, mediaSamples.sticker));
+    rememberMessage(adminMessage);
+    await send(sock, ADMIN, '.locks');
+    for (const m of old) assert.ok(deletedIds(sock).includes(m.id), `no borró ${m.mediaType} anterior`);
+    assert.ok(!deletedIds(sock).includes(adminMessage.id), 'no debe borrar mensajes de admins');
+    assert.match(lastReply(sock), /7 solicitudes/);
+    for (const content of Object.values(mediaSamples)) {
+        const m = await smsg(sock, rawMessage(MEMBER, content));
+        await handler(sock, m);
+        assert.ok(deletedIds(sock).includes(m.id), `no borró ${m.mediaType} nuevo`);
+    }
+    await send(sock, ADMIN, '.unlocks');
+    assert.ok(Object.values(db.group(G1).block).every(value => !value));
+    const allowed = await smsg(sock, rawMessage(MEMBER, mediaSamples.voice));
+    await handler(sock, allowed);
+    assert.ok(!deletedIds(sock).includes(allowed.id));
+});
+
+for (const [key, content] of Object.entries(mediaSamples)) {
+    const command: Record<string, string> = { sticker: 'antisticker', photo: 'antifoto', video: 'antivideo', gif: 'antigif', audio: 'antiaudio', voice: 'antivoice', document: 'antidocument' };
+    await test(`.${command[key]} revisa historial y mensajes nuevos`, async () => {
+        const sock = makeSock();
+        db.resetGroup(G1);
+        clearMessageStore();
+        const old = await smsg(sock, rawMessage(MEMBER, content));
+        rememberMessage(old);
+        await send(sock, ADMIN, `.${command[key]} on`);
+        assert.ok(deletedIds(sock).includes(old.id));
+        const next = await smsg(sock, rawMessage(MEMBER, content));
+        await handler(sock, next);
+        assert.ok(deletedIds(sock).includes(next.id));
+        await send(sock, ADMIN, `.${command[key]} off`);
+        const allowed = await smsg(sock, rawMessage(MEMBER, content));
+        await handler(sock, allowed);
+        assert.ok(!deletedIds(sock).includes(allowed.id));
+    });
+}
+
+await test('sticker citado se borra aunque no estuviera en caché y solo en su grupo', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1); db.resetGroup(G2); clearMessageStore();
+    const sha = Buffer.from('citado');
+    const quote = { extendedTextMessage: { text: '.locks', contextInfo: {
+        stanzaId: 'sticker-citado', participant: MEMBER,
+        quotedMessage: { stickerMessage: { fileSha256: sha } }
+    } } };
+    const cmd = await smsg(sock, rawMessage(ADMIN, quote, G1));
+    await handler(sock, cmd);
+    assert.ok(deletedIds(sock).includes('sticker-citado'));
+    assert.equal(Object.keys(db.group(G1).lockedStickers).length, 1);
+    clearMessageStore();
+    saveSettings({ groups: { command: { jid: G1, name: 'Comandos' }, admin: { jid: G2, name: 'Administrado' } } });
+    db.resetGroup(G2);
+    const remote = await smsg(sock, rawMessage(ADMIN, quote, G1));
+    await handler(sock, remote);
+    assert.equal(deletedIds(sock).filter((id: string) => id === 'sticker-citado').length, 1);
+    assert.equal(Object.keys(db.group(G2).lockedStickers).length, 1);
+    saveSettings({ groups: { command: { jid: '', name: '' }, admin: { jid: '', name: '' } } });
+});
+
+await test('videos circulares, paquetes de stickers y mensajes envueltos se bloquean', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1); clearMessageStore();
+    await send(sock, ADMIN, '.locks');
+    for (const content of [
+        { ptvMessage: { mimetype: 'video/mp4' } },
+        { stickerPackMessage: { name: 'pack' } },
+        { viewOnceMessageV2: { message: mediaSamples.photo } },
+        { documentWithCaptionMessage: { message: mediaSamples.document } }
+    ]) {
+        const m = await smsg(sock, rawMessage(MEMBER, content));
+        await handler(sock, m);
+        assert.ok(deletedIds(sock).includes(m.id), `no borró ${m.type}`);
+    }
+});
+
+await test('sin permisos de administrador no afirma limpiar el historial', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1); clearMessageStore();
+    sock.groups.get(G1).participants[0].admin = null;
+    invalidateGroupMeta(G1);
+    const old = await smsg(sock, rawMessage(MEMBER, mediaSamples.photo));
+    rememberMessage(old);
+    await send(sock, ADMIN, '.antifoto on');
+    assert.match(lastReply(sock), /debe ser administrador/);
+    assert.ok(!deletedIds(sock).includes(old.id));
+    invalidateGroupMeta(G1);
+});
+
+await test('antilink, antitag y antibot revisan historial sin expulsiones retroactivas', async () => {
+    const samples: any[] = [
+        ['antilink', text('visita https://example.com')],
+        ['antitag', { extendedTextMessage: { text: 'hola', contextInfo: { mentionedJid: [BOT, OWNER, ADMIN, MEMBER, MEMBER2] } } }],
+        ['antibot', { interactiveMessage: { body: { text: 'bot' } } }]
+    ];
+    for (const [feature, content] of samples) {
+        const sock = makeSock();
+        db.resetGroup(G1);
+        clearMessageStore();
+        const m = await smsg(sock, rawMessage(MEMBER, content));
+        rememberMessage(m);
+        await send(sock, ADMIN, `.${feature} on`);
+        assert.ok(deletedIds(sock).includes(m.id), `${feature} no revisó historial`);
+        assert.equal(kicks(sock).length, 0);
+    }
+});
+
+await test('antitag y antibot también actúan en mensajes nuevos', async () => {
+    for (const [feature, content] of [
+        ['antitag', { extendedTextMessage: { text: 'hola', contextInfo: { mentionedJid: [BOT, OWNER, ADMIN, MEMBER, MEMBER2] } } }],
+        ['antibot', { interactiveMessage: { body: { text: 'bot' } } }]
+    ] as [string, any][]) {
+        const sock = makeSock();
+        db.resetGroup(G1); clearMessageStore();
+        await send(sock, ADMIN, `.${feature} on`);
+        const m = await smsg(sock, rawMessage(MEMBER, content));
+        await handler(sock, m);
+        assert.ok(deletedIds(sock).includes(m.id), `${feature} no borró el mensaje`);
+        assert.equal(kicks(sock).length, feature === 'antibot' ? 1 : 0);
+    }
+});
+
+await test('antilink respeta el enlace propio en el historial', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1); clearMessageStore();
+    const own = await smsg(sock, rawMessage(MEMBER, text('https://chat.whatsapp.com/ABCDEFGH')));
+    rememberMessage(own);
+    await send(sock, ADMIN, '.antilink on');
+    assert.ok(!deletedIds(sock).includes(own.id));
+});
+
+await test('spam y flood históricos se detectan por tiempo sin sancionar', async () => {
+    for (const feature of ['antispam', 'antiflood']) {
+        const sock = makeSock();
+        db.resetGroup(G1);
+        clearMessageStore();
+        const group = db.group(G1);
+        group.antifloodLimit = 2;
+        for (let i = 0; i < 3; i++) rememberMessage(await smsg(sock, rawMessage(MEMBER, text(feature === 'antispam' ? 'repetido' : `mensaje ${i}`))));
+        await send(sock, ADMIN, `.${feature} on`);
+        assert.equal(deletedIds(sock).length, 3);
+        assert.equal(Object.keys(group.mutes).length, 0);
+    }
+});
+
+await test('antispam y antiflood usan contadores independientes', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1);
+    clearMessageStore();
+    const group = db.group(G1);
+    group.antifloodLimit = 3;
+    group.antispamLimit = 50;
+    await send(sock, ADMIN, '.antispam on');
+    await send(sock, ADMIN, '.antiflood on');
+    for (let i = 0; i < 3; i++) await send(sock, MEMBER, `diferente ${i}`);
+    assert.equal(deletedIds(sock).length, 0);
+    const next = await send(sock, MEMBER, 'cuarto');
+    assert.ok(deletedIds(sock).includes(next.id));
+});
+
+await test('historial sincronizado respeta bloqueos y nunca ejecuta comandos', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1);
+    clearMessageStore();
+    db.group(G1).block.photo = true;
+    const media = rawMessage(MEMBER, mediaSamples.photo);
+    const command = rawMessage(ADMIN, text('.locks'));
+    await ingestHistory(sock, [media, command]);
+    assert.ok(deletedIds(sock).includes(media.key.id));
+    assert.equal(db.group(G1).block.sticker, false);
+    await ingestHistory(sock, [media]);
+    assert.equal(deletedIds(sock).filter((id: string) => id === media.key.id).length, 1);
+});
+
+await test('la limpieza respeta whitelist y reporta solicitudes fallidas', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1);
+    clearMessageStore();
+    db.group(G1).whitelist['59899333333'] = { name: 'Miembro', by: 'admin', at: Date.now() };
+    const safe = await smsg(sock, rawMessage(MEMBER, mediaSamples.photo));
+    const failing = await smsg(sock, rawMessage(MEMBER2, mediaSamples.photo));
+    rememberMessage(safe); rememberMessage(failing);
+    const original = sock.sendMessage;
+    sock.sendMessage = async (jid: string, content: any, options: any) => {
+        if (content.delete) throw new Error('rechazado');
+        return original(jid, content, options);
+    };
+    await send(sock, ADMIN, '.antifoto on');
+    assert.equal(deletedIds(sock).length, 0);
+    assert.match(lastReply(sock), /1 fallidas/);
 });
 
 // ───────────────────────── 5. eventos de grupo ─────────────────────────

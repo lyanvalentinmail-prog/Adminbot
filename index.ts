@@ -23,6 +23,7 @@ import { EXIT_NEED_LINK, initBridge, underPanel } from './lib/bridge.ts';
 import { onParticipantsUpdate, startSchedulers } from './lib/events.ts';
 import { botKeys, candidateKeys, getCachedGroupMetadata, invalidateGroupMeta, isAdminParticipant } from './lib/helpers.ts';
 import { getStoredContent, rememberMessage } from './lib/msgstore.ts';
+import { ingestHistory } from './lib/history.ts';
 import printMessageLog from './lib/printlog.ts';
 import { migrateLegacySession } from './lib/sessions.ts';
 import { TMP_DIR, getSessionDir, loadSettings } from './lib/settings.ts';
@@ -387,7 +388,15 @@ export async function startBot(): Promise<void> {
         }
     });
 
+    sock.ev.on('messaging-history.set', ({ messages }: any) => {
+        void ingestHistory(sock, messages).catch(error => console.error('[ HISTORIAL ]:', error));
+    });
+
     sock.ev.on('messages.upsert', ({ messages, type }: any) => {
+        if (type === 'append') {
+            void ingestHistory(sock, messages).catch(error => console.error('[ HISTORIAL ]:', error));
+            return;
+        }
         if (type !== 'notify') return;
 
         for (const raw of messages) {
@@ -401,8 +410,12 @@ export async function startBot(): Promise<void> {
                 try {
                     const m = await smsg(sock, raw);
                     if (!m) return;
-                    // Mensajes antiguos que llegan al reconectar.
-                    if (m.timestamp && m.timestamp < bootTime - 60_000) return;
+                    // Los mensajes antiguos nunca ejecutan comandos ni sanciones, pero
+                    // se revisan contra las protecciones como historial disponible.
+                    if (m.timestamp && m.timestamp < bootTime - 60_000) {
+                        await ingestHistory(sock, [raw]);
+                        return;
+                    }
 
                     rememberMessage(m);
                     if (m.fromMe && sentIds.has(m.id)) return;

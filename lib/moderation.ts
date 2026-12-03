@@ -20,7 +20,7 @@ import {
     primaryKey
 } from './helpers.ts';
 import { deleteMessage, deleteStoredMessage } from './simple.ts';
-import { getRecentMessagesFrom } from './msgstore.ts';
+import { getRecentMessages, getRecentMessagesFrom, markMessageDeleted } from './msgstore.ts';
 
 /**
  * Motor de moderación: comprueba cada mensaje de grupo contra las
@@ -252,8 +252,8 @@ function contentHash(m: any): string {
     return '';
 }
 
-function windowFor(jid: string, key: string): { ts: number; hash: string }[] {
-    const id = `${jid}:${key}`;
+function windowFor(feature: string, jid: string, key: string): { ts: number; hash: string }[] {
+    const id = `${feature}:${jid}:${key}`;
     let list = windows.get(id);
     if (!list) {
         list = [];
@@ -272,7 +272,7 @@ function windowFor(jid: string, key: string): { ts: number; hash: string }[] {
 
 /** Anti-spam: mensajes repetidos o demasiados mensajes en poco tiempo. */
 export function spamHit(m: any, p: ProtCtx): Hit | null {
-    const list = windowFor(p.jid, p.senderKey);
+    const list = windowFor('spam', p.jid, p.senderKey);
     const hash = contentHash(m);
     const now = Date.now();
     list.push({ ts: now, hash });
@@ -292,7 +292,7 @@ export function spamHit(m: any, p: ProtCtx): Hit | null {
 
 /** Anti-flood: ráfagas de mensajes en pocos segundos. */
 export function floodHit(m: any, p: ProtCtx): Hit | null {
-    const list = windowFor(p.jid, p.senderKey);
+    const list = windowFor('flood', p.jid, p.senderKey);
     const now = Date.now();
     list.push({ ts: now, hash: contentHash(m) });
 
@@ -352,13 +352,13 @@ export async function protect(
     const hit = await options.detect(m, p);
     if (!hit) return false;
 
-    await deleteMessage(ctx.sock, m);
+    if (await deleteMessage(ctx.sock, m)) markMessageDeleted(p.jid, m.id);
 
     if (hit.purge) {
         const stored = getRecentMessagesFrom(p.jid, p.senderKeys, 8);
         for (const entry of stored) {
             if (entry.id === m.id) continue;
-            await deleteStoredMessage(ctx.sock, p.jid, entry);
+            if (!entry.deleted && await deleteStoredMessage(ctx.sock, p.jid, entry)) entry.deleted = true;
         }
     }
 
@@ -428,6 +428,82 @@ export async function ownInviteCode(sock: any, p: ProtCtx): Promise<string> {
     return code;
 }
 
+/** Opciones para revisar exclusivamente la protección recién activada. */
+export type HistoryScope = { kind: 'anti' | 'block'; key: string } | { kind: 'lock'; hash: string } | { kind: 'active' | 'all-block' };
+export interface HistoryResult { checked: number; matched: number; requested: number; failed: number; }
+
+// Serializa las limpiezas de un mismo grupo para no enviar borrados duplicados.
+const historyQueues = new Map<string, Promise<HistoryResult>>();
+
+/** Revisa solo el historial disponible en memoria. No aplica sanciones retroactivas. */
+export function sweepHistory(sock: any, jid: string, scope: HistoryScope): Promise<HistoryResult> {
+    const previous = historyQueues.get(jid);
+    const task = (previous ? previous.catch(() => undefined) : Promise.resolve()).then(async () => {
+        const result: HistoryResult = { checked: 0, matched: 0, requested: 0, failed: 0 };
+        const entries = [...getRecentMessages(jid)].filter(entry => entry.message && !entry.deleted && !entry.fromMe);
+        const group = db.group(jid);
+        const enabled = (kind: 'anti' | 'block', key: string) =>
+            scope.kind === 'active' || (scope.kind === 'all-block' && kind === 'block')
+                ? Boolean((group[kind] as Record<string, boolean>)[key])
+                : scope.kind === kind && scope.key === key && Boolean((group[kind] as Record<string, boolean>)[key]);
+        const timeline = new Map<string, typeof entries>();
+        const rateMatches = new Set<string>();
+        const contexts = new Map<string, ProtCtx>();
+        for (const entry of entries) {
+            // Se vuelve a consultar el contexto: permisos y whitelist pueden haber cambiado.
+            const p = await getProtCtx(sock, { ...entry.message });
+            if (!p || p.exempt) continue;
+            contexts.set(entry.id, p);
+            result.checked++;
+            const history = timeline.get(p.senderKey) || [];
+            history.push(entry);
+            timeline.set(p.senderKey, history);
+            if (enabled('anti', 'antiflood')) {
+                const burst = history.filter(item => entry.ts - item.ts <= 5000);
+                if (burst.length > group.antifloodLimit) for (const item of burst) rateMatches.add(item.id);
+            }
+            if (enabled('anti', 'antispam')) {
+                const recent = history.filter(item => entry.ts - item.ts <= 15000);
+                const hash = contentHash(entry.message);
+                const duplicates = hash ? history.filter(item => entry.ts - item.ts <= 60000 && contentHash(item.message) === hash) : [];
+                if (recent.length > group.antispamLimit) for (const item of recent) rateMatches.add(item.id);
+                if (duplicates.length >= 3) for (const item of duplicates) rateMatches.add(item.id);
+            }
+        }
+        for (const entry of entries) {
+            const p = contexts.get(entry.id);
+            if (!p || entry.deleted) continue;
+            const m = entry.message;
+            let match = rateMatches.has(entry.id) ||
+                (m.mediaType && enabled('block', m.mediaType)) ||
+                (enabled('anti', 'antitag') && countMentions(m) >= 5) ||
+                (enabled('anti', 'antibot') && looksLikeBot(m));
+            if (!match && enabled('anti', 'antilink') && hasLink(m.text)) {
+                const code = /chat\.whatsapp\.com\//i.test(m.text) ? await ownInviteCode(sock, p) : '';
+                match = !(code && m.text.includes(code));
+            }
+            if (!match && m.mediaType === 'sticker' && (scope.kind === 'active' || scope.kind === 'lock')) {
+                const hash = m.stickerHash || await hashSticker(sock, m);
+                match = Boolean(hash && (scope.kind === 'lock' ? hash === scope.hash : group.lockedStickers[hash]));
+            }
+            if (!match) continue;
+            result.matched++;
+            if (await deleteStoredMessage(sock, jid, entry)) {
+                entry.deleted = true;
+                result.requested++;
+            } else result.failed++;
+        }
+        return result;
+    });
+    historyQueues.set(jid, task);
+    void task.finally(() => { if (historyQueues.get(jid) === task) historyQueues.delete(jid); }).catch(() => {});
+    return task;
+}
+
+export function historySummary(result: HistoryResult): string {
+    return `Historial disponible: ${result.checked} revisados, ${result.requested} solicitudes de borrado enviadas${result.failed ? `, ${result.failed} fallidas` : ''}. WhatsApp puede limitar qué mensajes antiguos se borran.`;
+}
+
 // ───────────────────────── ayudas para los comandos ─────────────────────────
 
 const ON_WORDS = ['on', 'si', 'sí', 's', 'activar', 'activo', '1', 'true'];
@@ -455,6 +531,10 @@ export async function setFeature(ctx: any, kind: 'anti' | 'block', key: string, 
     }
 
     record[key] = next;
+    if (kind === 'anti' && (key === 'antispam' || key === 'antiflood')) {
+        const prefix = `${key === 'antispam' ? 'spam' : 'flood'}:${ctx.group.jid}:`;
+        for (const id of windows.keys()) if (id.startsWith(prefix)) windows.delete(id);
+    }
     db.save();
     await logAction(ctx.sock, ctx.groupRef, {
         type: 'settings',
@@ -465,7 +545,13 @@ export async function setFeature(ctx: any, kind: 'anti' | 'block', key: string, 
         reason: `${label}: ${next ? 'activado' : 'desactivado'}`,
         at: Date.now()
     });
-    return ctx.reply(`${next ? '✅' : '⭕'} *${label}* ${next ? 'activado' : 'desactivado'} en *${ctx.group.name}*.`);
+    let history = '';
+    if (next) {
+        history = ctx.group.isBotAdmin
+            ? `\n› ${historySummary(await sweepHistory(ctx.sock, ctx.group.jid, { kind, key }))}`
+            : '\n⚠️ El bot debe ser administrador para borrar mensajes y revisar el historial.';
+    }
+    return ctx.reply(`${next ? '✅' : '⭕'} *${label}* ${next ? 'activado' : 'desactivado'} en *${ctx.group.name}*.${history}`);
 }
 
 /** Hash SHA-256 de un sticker citado (para .locks / .unlocks). */
