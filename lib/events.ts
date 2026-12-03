@@ -167,11 +167,15 @@ export async function runSchedulerTick(sock: any): Promise<void> {
             const ref = { jid: group.id, name: group.name || 'Grupo' };
 
             if (group.closeUntil && now >= group.closeUntil) {
-                group.closeUntil = 0;
-                group.closeBy = '';
-                db.save();
+                const closeUntil = group.closeUntil;
                 try {
                     await sock.groupSettingUpdate(group.id, 'not_announcement');
+                    // Conserva el temporizador si falla la apertura o si se cambió durante la petición.
+                    if (group.closeUntil === closeUntil) {
+                        group.closeUntil = 0;
+                        group.closeBy = '';
+                        db.save();
+                    }
                     await sock.sendMessage(group.id, { text: '🔓 El grupo se abrió automáticamente.' });
                     await logAction(sock, ref, {
                         type: 'open',

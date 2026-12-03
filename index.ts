@@ -56,7 +56,7 @@ const presetPhone =
 
 let bannerShown = false;
 let loaderStarted = false;
-let schedulersStarted = false;
+let schedulerTimer: NodeJS.Timeout | null = null;
 let groupsTimer: NodeJS.Timeout | null = null;
 
 function cleanTmpCache(): void {
@@ -342,10 +342,7 @@ export async function startBot(): Promise<void> {
                 name: sock.user?.name || ''
             });
 
-            if (!schedulersStarted) {
-                schedulersStarted = true;
-                startSchedulers(sock);
-            }
+            if (!schedulerTimer) schedulerTimer = startSchedulers(sock);
 
             void publishGroups(sock);
             if (underPanel() && !groupsTimer) {
@@ -361,6 +358,10 @@ export async function startBot(): Promise<void> {
             if (groupsTimer) {
                 clearInterval(groupsTimer);
                 groupsTimer = null;
+            }
+            if (schedulerTimer) {
+                clearInterval(schedulerTimer);
+                schedulerTimer = null;
             }
 
             const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;

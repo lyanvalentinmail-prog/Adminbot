@@ -692,6 +692,22 @@ await test('.setgroup off devuelve todo a cada grupo', async () => {
 
 console.log('\nEventos de grupo');
 
+await test('el temporizador de apertura se conserva si falla y se reintenta', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1);
+    const group = db.group(G1);
+    group.closeUntil = Date.now() - 1000;
+    const deadline = group.closeUntil;
+    const open = sock.groupSettingUpdate;
+    sock.groupSettingUpdate = async () => { throw new Error('sin conexión'); };
+    await runSchedulerTick(sock);
+    assert.equal(group.closeUntil, deadline);
+    sock.groupSettingUpdate = open;
+    await runSchedulerTick(sock);
+    assert.equal(group.closeUntil, 0);
+    assert.ok(sock.calls.settings.some((call: any) => call.jid === G1 && call.setting === 'not_announcement'));
+});
+
 await test('bienvenida y despedida al entrar y salir', async () => {
     const sock = makeSock();
     db.resetGroup(G1);
