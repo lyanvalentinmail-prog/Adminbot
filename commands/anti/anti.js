@@ -5,7 +5,8 @@ const ANTI_LABELS = {
   antispam: 'Anti-spam',
   antiflood: 'Anti-flood',
   antibot: 'Anti-bots',
-  antitag: 'Anti-etiquetas'
+  antitag: 'Anti-etiquetas',
+  antipalabra: 'Anti-palabras'
 };
 
 const BLOCK_LABELS = {

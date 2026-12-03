@@ -21,6 +21,7 @@ import {
 } from './helpers.ts';
 import { deleteMessage, deleteStoredMessage } from './simple.ts';
 import { getRecentMessages, getRecentMessagesFrom, markMessageDeleted } from './msgstore.ts';
+import { hasBlockedWord } from './words.ts';
 
 /**
  * Motor de moderación: comprueba cada mensaje de grupo contra las
@@ -45,6 +46,7 @@ export const ACTION_NAMES: Record<string, string> = {
     antiflood: 'Anti-flood',
     antibot: 'Anti-bots',
     antitag: 'Anti-etiquetas',
+    antipalabra: 'Anti-palabras',
     sticker: 'Sticker bloqueado',
     gif: 'GIF bloqueado',
     photo: 'Foto bloqueada',
@@ -477,6 +479,7 @@ export function sweepHistory(sock: any, jid: string, scope: HistoryScope): Promi
             let match = rateMatches.has(entry.id) ||
                 (m.mediaType && enabled('block', m.mediaType)) ||
                 (enabled('anti', 'antitag') && countMentions(m) >= 5) ||
+                (enabled('anti', 'antipalabra') && hasBlockedWord(m.text, group.blockedWords)) ||
                 (enabled('anti', 'antibot') && looksLikeBot(m));
             if (!match && enabled('anti', 'antilink') && hasLink(m.text)) {
                 const code = /chat\.whatsapp\.com\//i.test(m.text) ? await ownInviteCode(sock, p) : '';

@@ -153,7 +153,7 @@ console.log('\nComandos');
 const REQUIRED: Record<string, string[]> = {
     advertencias: ['warn', 'unwarn', 'warns', 'clearwarns', 'warnlimit'],
     sanciones: ['ban', 'unban', 'tempban', 'kick', 'mute', 'unmute'],
-    anti: ['anti', 'antilink', 'antispam', 'antiflood', 'antibot', 'antitag'],
+    anti: ['anti', 'antilink', 'antispam', 'antiflood', 'antibot', 'antitag', 'antipalabra', 'addpalabra', 'delpalabra'],
     bloqueadores: ['antisticker', 'antigif', 'antifoto', 'antivideo', 'antiaudio', 'antidocument', 'antivoice', 'locks', 'unlocks'],
     grupo: ['close', 'open', 'time', 'clear', 'setadmin', 'tagall'],
     info: ['userinfo', 'id', 'infogroup', 'modlogs', 'logs', 'report'],
@@ -165,7 +165,7 @@ const REQUIRED: Record<string, string[]> = {
 await loadCommands(false);
 saveSettings({ owners: ['59899111111'], prefix: '.', maintenance: false, groups: { command: { jid: '', name: '' }, admin: { jid: '', name: '' } } });
 
-await test('se cargan los 58 comandos pedidos', () => {
+await test('se cargan todos los comandos pedidos', () => {
     assert.equal(listCommands().length, Object.values(REQUIRED).flat().length);
 });
 
@@ -774,6 +774,88 @@ await test('sticker citado se borra aunque no estuviera en caché y solo en su g
     saveSettings({ groups: { command: { jid: '', name: '' }, admin: { jid: '', name: '' } } });
 });
 
+await test('antisticker bloquea stickers Lottie y sticker con audio sin bloquear audio normal', async () => {
+    const { proto } = await import('@whiskeysockets/baileys');
+    const sock = makeSock();
+    db.resetGroup(G1); clearMessageStore();
+    const sha = Buffer.from('sticker-lottie');
+    // El protobuf instalado reconoce lottieStickerMessage y permite combinar
+    // stickerMessage con audioMessage; no hay un campo específico de audio en StickerMessage.
+    const composite = proto.Message.decode(proto.Message.encode(proto.Message.fromObject({
+        audioMessage: { mimetype: 'audio/ogg', ptt: true },
+        stickerMessage: { fileSha256: sha, mimetype: 'image/webp', isAnimated: true }
+    })).finish());
+    const lottie = proto.Message.decode(proto.Message.encode(proto.Message.fromObject({
+        lottieStickerMessage: { message: { stickerMessage: { fileSha256: sha, isLottie: true } } }
+    })).finish());
+    const wrapped = { ephemeralMessage: { message: { lottieStickerMessage: { message: {
+        stickerMessage: { fileSha256: sha, isAnimated: true }
+    } } } } };
+    const old = await smsg(sock, rawMessage(MEMBER, composite));
+    assert.equal(old.mediaType, 'sticker');
+    rememberMessage(old);
+    await send(sock, ADMIN, '.antisticker on');
+    assert.ok(deletedIds(sock).includes(old.id));
+    for (const content of [composite, lottie, wrapped]) {
+        const m = await smsg(sock, rawMessage(MEMBER, content));
+        assert.equal(m.mediaType, 'sticker');
+        await handler(sock, m);
+        assert.ok(deletedIds(sock).includes(m.id));
+    }
+    const audio = await smsg(sock, rawMessage(MEMBER, mediaSamples.voice));
+    await handler(sock, audio);
+    assert.ok(!deletedIds(sock).includes(audio.id), 'antisticker no debe bloquear notas de voz normales');
+    const admin = await smsg(sock, rawMessage(ADMIN, lottie));
+    await handler(sock, admin);
+    assert.ok(!deletedIds(sock).includes(admin.id), 'se respeta la excepción de administradores');
+    await send(sock, ADMIN, '.antisticker off');
+    const allowed = await smsg(sock, rawMessage(MEMBER, lottie));
+    await handler(sock, allowed);
+    assert.ok(!deletedIds(sock).includes(allowed.id));
+});
+
+await test('.locks borra stickers Lottie sincronizados y mensajes nuevos con sticker y audio', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1); clearMessageStore();
+    await send(sock, ADMIN, '.locks');
+    const old = rawMessage(MEMBER, { lottieStickerMessage: { message: {
+        stickerMessage: { fileSha256: Buffer.from('lottie'), isLottie: true }
+    } } });
+    await ingestHistory(sock, [old]);
+    assert.ok(deletedIds(sock).includes(old.key.id));
+    const next = await smsg(sock, rawMessage(MEMBER, {
+        audioMessage: { mimetype: 'audio/ogg', ptt: true },
+        stickerMessage: { mimetype: 'image/webp', isAnimated: true }
+    }));
+    await handler(sock, next);
+    assert.ok(deletedIds(sock).includes(next.id));
+});
+
+await test('.locks y .unlocks identifican un sticker Lottie citado y su historial', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1); clearMessageStore();
+    const sha = Buffer.from('sticker-lottie-citado');
+    const sticker = { lottieStickerMessage: { message: { stickerMessage: { fileSha256: sha, isLottie: true } } } };
+    const other = { lottieStickerMessage: { message: { stickerMessage: { fileSha256: Buffer.from('otro'), isLottie: true } } } };
+    const old = await smsg(sock, rawMessage(MEMBER, sticker));
+    rememberMessage(old);
+    const quotedCommand = (command: string) => ({ extendedTextMessage: { text: command, contextInfo: {
+        stanzaId: old.id, participant: MEMBER, quotedMessage: sticker
+    } } });
+    await handler(sock, await smsg(sock, rawMessage(ADMIN, quotedCommand('.locks'))));
+    assert.ok(deletedIds(sock).includes(old.id));
+    const next = await smsg(sock, rawMessage(MEMBER, sticker));
+    await handler(sock, next);
+    assert.ok(deletedIds(sock).includes(next.id));
+    const different = await smsg(sock, rawMessage(MEMBER, other));
+    await handler(sock, different);
+    assert.ok(!deletedIds(sock).includes(different.id));
+    await handler(sock, await smsg(sock, rawMessage(ADMIN, quotedCommand('.unlocks'))));
+    const allowed = await smsg(sock, rawMessage(MEMBER, sticker));
+    await handler(sock, allowed);
+    assert.ok(!deletedIds(sock).includes(allowed.id));
+});
+
 await test('videos circulares, paquetes de stickers y mensajes envueltos se bloquean', async () => {
     const sock = makeSock();
     db.resetGroup(G1); clearMessageStore();
@@ -904,6 +986,156 @@ await test('la limpieza respeta whitelist y reporta solicitudes fallidas', async
     await send(sock, ADMIN, '.antifoto on');
     assert.equal(deletedIds(sock).length, 0);
     assert.match(lastReply(sock), /1 fallidas/);
+});
+
+// ───────────────────────── anti-palabras ─────────────────────────
+
+console.log('\nAnti-palabras');
+
+await test('alta, lista, activación, coincidencia y desactivación de anti-palabra', async () => {
+    const sock = makeSock(); db.resetGroup(G1); clearMessageStore();
+    await send(sock, ADMIN, '.addpalabra ÁrBoL');
+    assert.deepEqual(db.group(G1).blockedWords, ['arbol']);
+    await send(sock, ADMIN, '.addpalabra ARBOL');
+    assert.match(lastReply(sock), /ya está/i);
+    await send(sock, ADMIN, '.addpalabra dos palabras');
+    assert.match(lastReply(sock), /una sola palabra/i);
+    await send(sock, ADMIN, '.addpalabra');
+    assert.match(lastReply(sock), /arbol/i);
+    const before = await smsg(sock, rawMessage(MEMBER, text('árbol')));
+    await handler(sock, before);
+    assert.ok(!deletedIds(sock).includes(before.id));
+    await send(sock, ADMIN, '.antipalabra on');
+    await send(sock, ADMIN, '.anti');
+    assert.match(lastReply(sock), /✅ Anti-palabras/);
+    const cases = [text('¡un ÁRBOL!'), { imageMessage: { caption: 'un árbol', mimetype: 'image/jpeg' } }];
+    for (const content of cases) {
+        const m = await smsg(sock, rawMessage(MEMBER, content));
+        await handler(sock, m);
+        assert.ok(deletedIds(sock).includes(m.id));
+    }
+    for (const value of ['arbolito', 'superarbol', 'arbol_1', 'sin coincidencia']) {
+        const m = await smsg(sock, rawMessage(MEMBER, text(value)));
+        await handler(sock, m);
+        assert.ok(!deletedIds(sock).includes(m.id), `falso positivo: ${value}`);
+    }
+    await send(sock, ADMIN, '.antipalabra off');
+    const after = await smsg(sock, rawMessage(MEMBER, text('arbol')));
+    await handler(sock, after);
+    assert.ok(!deletedIds(sock).includes(after.id));
+});
+
+await test('el anti-palabra requiere que el bot sea administrador para borrar', async () => {
+    const sock = makeSock(); db.resetGroup(G1); clearMessageStore();
+    sock.groups.get(G1).participants[0].admin = null;
+    invalidateGroupMeta(G1);
+    await send(sock, ADMIN, '.addpalabra prueba');
+    await send(sock, ADMIN, '.antipalabra on');
+    assert.match(lastReply(sock), /debe ser administrador/i);
+    const m = await smsg(sock, rawMessage(MEMBER, text('prueba')));
+    await handler(sock, m);
+    assert.ok(!deletedIds(sock).includes(m.id));
+    invalidateGroupMeta(G1);
+});
+
+await test('palabras usan límites Unicode y ñ distinta de n', async () => {
+    const sock = makeSock(); db.resetGroup(G1); clearMessageStore();
+    await send(sock, ADMIN, '.addpalabra año');
+    await send(sock, ADMIN, '.antipalabra on');
+    const yes = await smsg(sock, rawMessage(MEMBER, text('¡AÑO!')));
+    const no = await smsg(sock, rawMessage(MEMBER, text('ano')));
+    await handler(sock, yes); await handler(sock, no);
+    assert.ok(deletedIds(sock).includes(yes.id));
+    assert.ok(!deletedIds(sock).includes(no.id));
+});
+
+await test('solo administradores gestionan la lista; se respetan whitelist y exenciones', async () => {
+    const sock = makeSock(); db.resetGroup(G1); clearMessageStore();
+    await send(sock, MEMBER, '.addpalabra mala');
+    assert.match(lastReply(sock), /administradores/i);
+    assert.deepEqual(db.group(G1).blockedWords, []);
+    await send(sock, ADMIN, '.addpalabra mala');
+    await send(sock, MEMBER, '.delpalabra mala');
+    assert.deepEqual(db.group(G1).blockedWords, ['mala']);
+    await send(sock, MEMBER, '.antipalabra on');
+    assert.equal(db.group(G1).anti.antipalabra, false);
+    await send(sock, ADMIN, '.antipalabra on');
+    db.group(G1).whitelist['59899333333'] = { name: 'Miembro', by: 'admin', at: Date.now() };
+    for (const sender of [MEMBER, ADMIN, OWNER]) {
+        const m = await smsg(sock, rawMessage(sender, text('mala')));
+        await handler(sock, m);
+        assert.ok(!deletedIds(sock).includes(m.id));
+    }
+    const ordinary = await smsg(sock, rawMessage(MEMBER2, text('mala')));
+    await handler(sock, ordinary);
+    assert.ok(deletedIds(sock).includes(ordinary.id));
+});
+
+await test('quitar palabra no desactiva otras y respeta on/off', async () => {
+    const sock = makeSock(); db.resetGroup(G1); clearMessageStore();
+    await send(sock, ADMIN, '.addpalabra uno');
+    await send(sock, ADMIN, '.addpalabra dos');
+    await send(sock, ADMIN, '.antipalabra on');
+    await send(sock, ADMIN, '.delpalabra UNO');
+    assert.deepEqual(db.group(G1).blockedWords, ['dos']);
+    const uno = await smsg(sock, rawMessage(MEMBER, text('uno')));
+    const dos = await smsg(sock, rawMessage(MEMBER, text('dos')));
+    await handler(sock, uno); await handler(sock, dos);
+    assert.ok(!deletedIds(sock).includes(uno.id));
+    assert.ok(deletedIds(sock).includes(dos.id));
+});
+
+await test('anti-palabra se aplica al historial disponible al activar o añadir', async () => {
+    const sock = makeSock(); db.resetGroup(G1); clearMessageStore();
+    const old = await smsg(sock, rawMessage(MEMBER, text('mala')));
+    rememberMessage(old);
+    await send(sock, ADMIN, '.addpalabra mala');
+    assert.ok(!deletedIds(sock).includes(old.id));
+    await send(sock, ADMIN, '.antipalabra on');
+    assert.ok(deletedIds(sock).includes(old.id));
+    const newOld = await smsg(sock, rawMessage(MEMBER, text('otra')));
+    rememberMessage(newOld);
+    await send(sock, ADMIN, '.addpalabra otra');
+    assert.ok(deletedIds(sock).includes(newOld.id));
+    const synced = rawMessage(MEMBER, text('mala'));
+    await ingestHistory(sock, [synced]);
+    assert.ok(deletedIds(sock).includes(synced.key.id));
+});
+
+await test('palabras y protección son independientes por grupo y permiten enrutado remoto', async () => {
+    const sock = makeSock(); db.resetGroup(G1); db.resetGroup(G2); clearMessageStore();
+    saveSettings({ groups: { command: { jid: G1, name: 'Comandos' }, admin: { jid: G2, name: 'Administrado' } } });
+    await send(sock, ADMIN, '.addpalabra mala', G1);
+    await send(sock, ADMIN, '.antipalabra on', G1);
+    assert.deepEqual(db.group(G1).blockedWords, []);
+    assert.deepEqual(db.group(G2).blockedWords, ['mala']);
+    for (const [chat, shouldDelete] of [[G1, false], [G2, true]] as const) {
+        const m = await smsg(sock, rawMessage(MEMBER, text('mala'), chat));
+        await handler(sock, m);
+        assert.equal(deletedIds(sock).includes(m.id), shouldDelete);
+    }
+    saveSettings({ groups: { command: { jid: '', name: '' }, admin: { jid: '', name: '' } } });
+});
+
+await test('persistencia, importación de bases antiguas y reset de palabras', async () => {
+    db.resetGroup(G1);
+    const group = db.group(G1);
+    group.blockedWords.push('arbol'); group.anti.antipalabra = true;
+    db.save(); db.flush();
+    const saved = JSON.parse(fs.readFileSync(db.file, 'utf8'));
+    assert.deepEqual(saved.groups[G1].blockedWords, ['arbol']);
+    db.import(saved);
+    assert.deepEqual(db.group(G1).blockedWords, ['arbol']);
+    assert.equal(db.group(G1).anti.antipalabra, true);
+    const legacy = db.export() as any;
+    delete legacy.groups[G1].blockedWords;
+    delete legacy.groups[G1].anti.antipalabra;
+    db.import(legacy);
+    assert.deepEqual(db.group(G1).blockedWords, []);
+    assert.equal(db.group(G1).anti.antipalabra, false);
+    db.group(G1).blockedWords.push('mala');
+    db.resetGroup(G1);
+    assert.deepEqual(db.group(G1).blockedWords, []);
 });
 
 // ───────────────────────── 5. eventos de grupo ─────────────────────────
