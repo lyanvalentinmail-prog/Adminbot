@@ -16,6 +16,9 @@ export interface StoredMessage {
     /** Claves posibles del autor (número y LID). */
     keys: string[];
     ts: number;
+    /** Datos necesarios para revisar protecciones sobre el historial disponible. */
+    message?: any;
+    deleted?: boolean;
 }
 
 const MAX_PER_CHAT = 300;
@@ -40,8 +43,17 @@ export function rememberMessage(m: any): void {
         fromMe: Boolean(m.fromMe),
         participant: String(m.key?.participant || m.key?.participantAlt || m.sender || ''),
         keys: candidateKeys([m.sender, m.senderAlt, m.key?.participant, m.key?.participantAlt]),
-        ts: m.timestamp || Date.now()
+        ts: m.timestamp || Date.now(),
+        message: {
+            id: m.id, chat: m.chat, key: m.key, raw: m.raw, isGroup: m.isGroup,
+            fromMe: m.fromMe, sender: m.sender, senderAlt: m.senderAlt,
+            senderKeys: m.senderKeys, pushName: m.pushName, timestamp: m.timestamp,
+            text: m.text, type: m.type, msg: m.msg, message: m.message,
+            mediaType: m.mediaType, stickerHash: m.stickerHash, mentionedJid: m.mentionedJid
+        }
     });
+    // Las sincronizaciones históricas pueden llegar fuera de orden.
+    list.sort((a, b) => a.ts - b.ts);
     if (list.length > MAX_PER_CHAT) list.splice(0, list.length - MAX_PER_CHAT);
 
     const key = `${chat}:${m.id}`;
@@ -62,6 +74,11 @@ export function getRecentMessagesFrom(chat: string, keys: string[], limit = 10):
     return getRecentMessages(chat)
         .filter(entry => !entry.fromMe && entry.keys.some(key => keys.includes(key)))
         .slice(-limit);
+}
+
+export function markMessageDeleted(chat: string, id: string): void {
+    const entry = recent.get(chat)?.find(item => item.id === id);
+    if (entry) entry.deleted = true;
 }
 
 export function getStoredContent(remoteJid: string, id: string): any {
