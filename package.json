@@ -1,0 +1,48 @@
+{
+  "name": "adminbot",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "description": "AdminBot - bot de WhatsApp para administración de grupos (Baileys) con panel de control para Termux",
+  "main": "launcher.ts",
+  "author": "lyanvalentinmail-prog",
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning launcher.ts",
+    "bot": "node --disable-warning=ExperimentalWarning index.ts",
+    "qr": "node --disable-warning=ExperimentalWarning index.ts --qr",
+    "code": "node --disable-warning=ExperimentalWarning index.ts --code",
+    "dev": "node --disable-warning=ExperimentalWarning --watch index.ts",
+    "reset": "node --disable-warning=ExperimentalWarning launcher.ts --wipe-all",
+    "build": "tsc --noEmit",
+    "test": "node --disable-warning=ExperimentalWarning tests/smoke.ts"
+  },
+  "imports": {
+    "#config": "./config.ts",
+    "#db": "./lib/store.ts",
+    "#lib": "./lib/helpers.ts",
+    "#simple": "./lib/simple.ts",
+    "#settings": "./lib/settings.ts",
+    "#handler": "./handler.ts",
+    "#loader": "./lib/loader.ts",
+    "#bridge": "./lib/bridge.ts",
+    "#mod": "./lib/moderation.ts",
+    "#msgstore": "./lib/msgstore.ts",
+    "#menu": "./lib/menu.ts",
+    "#events": "./lib/events.ts"
+  },
+  "dependencies": {
+    "@hapi/boom": "^10.0.1",
+    "@whiskeysockets/baileys": "^7.0.1",
+    "chalk": "^5.4.1",
+    "pino": "^9.6.0",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "@types/qrcode": "^1.5.5",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  }
+}

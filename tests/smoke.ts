@@ -1,0 +1,728 @@
+/**
+ * Pruebas de humo de AdminBot (sin conexión a WhatsApp).
+ *
+ *   npm test
+ *
+ * Comprueba que todos los comandos pedidos existen y se cargan, que las
+ * utilidades funcionan y que el handler aplica permisos, sanciones,
+ * protecciones y el enrutado "grupo de comandos → grupo a administrar".
+ */
+
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+// Base de datos y ajustes temporales: las pruebas nunca tocan los datos reales.
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adminbot-test-'));
+process.env.ADMINBOT_DB_FILE = path.join(tmpDir, 'db.json');
+process.env.ADMINBOT_SETTINGS_FILE = path.join(tmpDir, 'settings.json');
+
+const { loadCommands, listCommands, findCommand, normalizeCommandName } = await import('#loader');
+const { handler } = await import('#handler');
+const { smsg } = await import('#simple');
+const db = (await import('#db')).default;
+const { loadSettings, saveSettings, resetSettings, cleanNumber, WARN_ACTION_NAMES } = await import('#settings');
+const { parseDuration, splitDuration, formatDuration, invalidateGroupMeta, extractMentions } = await import('#lib');
+const { hasLink, countMentions, looksLikeBot, ACTION_NAMES } = await import('#mod');
+const { formatTemplate, runSchedulerTick, onParticipantsUpdate } = await import('#events');
+const { rememberMessage, clearMessageStore } = await import('#msgstore');
+const { CATEGORIES, findCategory, commandsOf, commandLine, usedCategories } = await import('#menu');
+
+let passed = 0;
+const failures: string[] = [];
+
+async function test(name: string, fn: () => void | Promise<void>): Promise<void> {
+    try {
+        await fn();
+        passed++;
+        console.log(`  ✔ ${name}`);
+    } catch (error: any) {
+        failures.push(name);
+        console.log(`  ✖ ${name}\n      ${String(error?.message || error).split('\n').join('\n      ')}`);
+    }
+}
+
+// ───────────────────────── datos de prueba ─────────────────────────
+
+const BOT = '59899000000@s.whatsapp.net';
+const OWNER = '59899111111@s.whatsapp.net';
+const ADMIN = '59899222222@s.whatsapp.net';
+const MEMBER = '59899333333@s.whatsapp.net';
+const MEMBER2 = '59899444444@s.whatsapp.net';
+const G1 = '120363000000000001@g.us';
+const G2 = '120363000000000002@g.us';
+
+function makeSock() {
+    const calls = {
+        sent: [] as { jid: string; content: any; options: any }[],
+        participants: [] as { jid: string; jids: string[]; action: string }[],
+        settings: [] as { jid: string; setting: string }[]
+    };
+    const groups = new Map<string, any>();
+    for (const [jid, subject] of [[G1, 'Grupo de Comandos'], [G2, 'Grupo Administrado']] as const) {
+        groups.set(jid, {
+            id: jid,
+            subject,
+            owner: OWNER,
+            participants: [
+                { id: BOT, admin: 'admin' },
+                { id: OWNER, admin: 'superadmin' },
+                { id: ADMIN, admin: 'admin' },
+                { id: MEMBER },
+                { id: MEMBER2 }
+            ]
+        });
+    }
+
+    const sock: any = {
+        user: { id: '59899000000:12@s.whatsapp.net', name: 'AdminBot' },
+        authState: { creds: { me: { id: BOT } } },
+        calls,
+        groups,
+        async groupMetadata(jid: string) {
+            const meta = groups.get(jid);
+            if (!meta) throw new Error('grupo no encontrado');
+            return meta;
+        },
+        async groupFetchAllParticipating() {
+            return Object.fromEntries(groups);
+        },
+        async sendMessage(jid: string, content: any, options: any = {}) {
+            calls.sent.push({ jid, content, options });
+            return { key: { remoteJid: jid, id: `sent-${calls.sent.length}`, fromMe: true } };
+        },
+        async groupParticipantsUpdate(jid: string, jids: string[], action: string) {
+            calls.participants.push({ jid, jids, action });
+            return jids.map(id => ({ status: '200', jid: id }));
+        },
+        async groupSettingUpdate(jid: string, setting: string) {
+            calls.settings.push({ jid, setting });
+        },
+        async readMessages() {},
+        async updateMediaMessage(message: any) {
+            return message;
+        },
+        async groupInviteCode() {
+            return 'ABCDEFGH';
+        },
+        async newsletterMetadata() {
+            return {};
+        },
+        async newsletterFollow() {
+            return {};
+        },
+        signalRepository: { lidMapping: { async getPNForLID() { return null; } } },
+        ev: { on() {} }
+    };
+    return sock;
+}
+
+let seq = 0;
+
+/** Crea un mensaje crudo como los que entrega Baileys. */
+function rawMessage(from: string, content: any, chat = G1, pushName = 'Prueba') {
+    seq++;
+    return {
+        key: { remoteJid: chat, id: `msg-${seq}`, fromMe: false, participant: from },
+        message: content,
+        messageTimestamp: Math.floor(Date.now() / 1000),
+        pushName
+    };
+}
+
+const text = (value: string, extra: any = {}) => ({ conversation: value, ...extra });
+
+async function send(sock: any, from: string, value: string, chat = G1) {
+    const m = await smsg(sock, rawMessage(from, text(value), chat));
+    await handler(sock, m);
+    return m;
+}
+
+const replies = (sock: any) => sock.calls.sent.filter((entry: any) => typeof entry.content?.text === 'string').map((entry: any) => entry.content.text);
+const lastReply = (sock: any) => replies(sock).at(-1) || '';
+const deletedIds = (sock: any) =>
+    sock.calls.sent.filter((entry: any) => entry.content?.delete).map((entry: any) => entry.content.delete.id);
+const kicks = (sock: any) => sock.calls.participants.filter((entry: any) => entry.action === 'remove');
+
+// ───────────────────────── 1. estructura de comandos ─────────────────────────
+
+console.log('\nComandos');
+
+const REQUIRED: Record<string, string[]> = {
+    advertencias: ['warn', 'unwarn', 'warns', 'clearwarns', 'warnlimit'],
+    sanciones: ['ban', 'unban', 'tempban', 'kick', 'mute', 'unmute'],
+    anti: ['anti', 'antilink', 'antispam', 'antiflood', 'antibot', 'antitag'],
+    bloqueadores: ['antisticker', 'antigif', 'antifoto', 'antivideo', 'antiaudio', 'antidocument', 'antivoice', 'locks', 'unlocks'],
+    grupo: ['close', 'open', 'time', 'clear', 'setadmin', 'tagall'],
+    info: ['userinfo', 'id', 'infogroup', 'modlogs', 'logs', 'report'],
+    config: ['setwelcome', 'setgoodbye', 'setlog', 'setprefix', 'backup', 'maintenance', 'setgroup'],
+    avanzada: ['maxwarn', 'warnaction', 'antispamlimit', 'antifloodlimit', 'whitelist', 'unwhitelist', 'resetsettings'],
+    utilidades: ['help', 'commands', 'ping', 'botinfo', 'uptime', 'menu']
+};
+
+await loadCommands(false);
+saveSettings({ owners: ['59899111111'], prefix: '.', maintenance: false, groups: { command: { jid: '', name: '' }, admin: { jid: '', name: '' } } });
+
+await test('se cargan los 58 comandos pedidos', () => {
+    assert.equal(listCommands().length, Object.values(REQUIRED).flat().length);
+});
+
+for (const [category, names] of Object.entries(REQUIRED)) {
+    await test(`${category}: ${names.join(', ')}`, () => {
+        for (const name of names) {
+            const entry = findCommand(name);
+            assert.ok(entry, `falta .${name}`);
+            assert.equal(entry.category, category, `.${name} está en otra categoría`);
+            assert.ok(entry.description, `.${name} no tiene descripción`);
+            assert.equal(path.basename(path.dirname(entry.file)), category, `.${name} no está en su carpeta`);
+        }
+    });
+}
+
+await test('cada comando vive en su propio archivo', () => {
+    const files = new Set(listCommands().map(entry => entry.file));
+    assert.equal(files.size, listCommands().length);
+});
+
+await test('el menú lista todas las categorías usadas', () => {
+    assert.deepEqual(usedCategories().map(category => category.id), Object.keys(REQUIRED));
+    for (const category of CATEGORIES) assert.ok(commandsOf(category).length > 0, `${category.id} vacía`);
+});
+
+await test('el menú muestra el comando con su uso', () => {
+    const line = commandLine(findCommand('warn')!, '.');
+    assert.ok(line.startsWith('.warn'), line);
+    assert.ok(line.includes('>etiquetar/número<'), line);
+});
+
+await test('la ayuda de un comando indica sus permisos', async () => {
+    const sock = makeSock();
+    await send(sock, MEMBER, '.help kick');
+    const reply = lastReply(sock);
+    assert.ok(reply.includes('.kick'), reply);
+    assert.ok(/admin/i.test(reply), reply);
+});
+
+// ───────────────────────── 2. utilidades ─────────────────────────
+
+console.log('\nUtilidades');
+
+await test('parseDuration: número = minutos, y unidades', () => {
+    assert.equal(parseDuration('10'), 600_000);
+    assert.equal(parseDuration('30s'), 30_000);
+    assert.equal(parseDuration('2h'), 7_200_000);
+    assert.equal(parseDuration('1d'), 86_400_000);
+    assert.equal(parseDuration('0'), null);
+    assert.equal(parseDuration('abc'), null);
+});
+
+await test('splitDuration separa el tiempo del motivo', () => {
+    assert.deepEqual(splitDuration('10m spam'), { ms: 600_000, rest: 'spam' });
+    assert.deepEqual(splitDuration('spam'), { ms: null, rest: 'spam' });
+});
+
+await test('formatDuration', () => {
+    assert.equal(formatDuration(3_661_000), '1h 1m');
+    assert.equal(formatDuration(0), '0s');
+});
+
+await test('normalizeCommandName quita tildes y mayúsculas', () => {
+    assert.equal(normalizeCommandName('MENÚ'), 'menu');
+    assert.equal(normalizeCommandName('  Warn '), 'warn');
+});
+
+await test('cleanNumber y menciones', () => {
+    assert.equal(cleanNumber('+598 99 123 456'), '59899123456');
+    assert.deepEqual(extractMentions('hola @59899123456 y @59899123456'), ['59899123456@s.whatsapp.net']);
+});
+
+await test('detector de enlaces', () => {
+    assert.equal(hasLink('mira https://ejemplo.com'), true);
+    assert.equal(hasLink('visita www.ejemplo.com'), true);
+    assert.equal(hasLink('hola grupo, ¿cómo están?'), false);
+});
+
+await test('contador de etiquetas y detector de bots', () => {
+    assert.equal(countMentions({ text: '@59899111111 @59899222222', mentionedJid: [] }), 2);
+    assert.equal(countMentions({ text: 'hola', mentionedJid: [MEMBER] }), 1);
+    assert.equal(looksLikeBot({ sender: '13135551234@s.whatsapp.net', raw: { message: {} } }), true);
+    assert.equal(looksLikeBot({ sender: MEMBER, raw: { message: {} }, type: 'conversation' }), false);
+});
+
+await test('plantillas de bienvenida', () => {
+    const out = formatTemplate('Hola @user, bienvenido a @group (@count)', {
+        users: [{ jid: MEMBER, key: '59899333333', keys: [], number: '59899333333', name: 'Ana', isBot: false }],
+        group: 'Mi Grupo',
+        count: 5
+    });
+    assert.equal(out, 'Hola @59899333333, bienvenido a Mi Grupo (5)');
+});
+
+await test('acciones de advertencia y registros con nombre', () => {
+    assert.deepEqual(Object.keys(WARN_ACTION_NAMES).sort(), ['ban', 'kick', 'mute', 'none']);
+    assert.equal(ACTION_NAMES.warn, 'Advertencia');
+});
+
+// ───────────────────────── 3. handler ─────────────────────────
+
+console.log('\nHandler');
+
+await test('.menu muestra el menú completo', async () => {
+    const sock = makeSock();
+    await send(sock, MEMBER, '.menu');
+    const reply = lastReply(sock);
+    for (const category of CATEGORIES) assert.ok(reply.includes(category.title), `falta ${category.title}`);
+    assert.ok(reply.includes('.warn'), reply);
+});
+
+await test('.menu <categoría> muestra solo esa categoría', async () => {
+    const sock = makeSock();
+    await send(sock, MEMBER, '.menu sanciones');
+    const reply = lastReply(sock);
+    assert.ok(reply.includes('.tempban'), reply);
+    assert.ok(!reply.includes('.antilink'), reply);
+});
+
+await test('.commands, .ping, .botinfo y .uptime responden', async () => {
+    const sock = makeSock();
+    for (const command of ['.commands', '.ping', '.botinfo', '.uptime']) {
+        await send(sock, MEMBER, command);
+        assert.ok(replies(sock).length > 0, `${command} no respondió`);
+    }
+    assert.ok(replies(sock).some((reply: string) => reply.includes('Pong')), 'ping');
+});
+
+await test('un comando inexistente lo indica', async () => {
+    const sock = makeSock();
+    await send(sock, MEMBER, '.noexiste');
+    assert.match(lastReply(sock), /no existe/i);
+});
+
+await test('un miembro no puede usar comandos de admin', async () => {
+    const sock = makeSock();
+    await send(sock, MEMBER, `.kick @${MEMBER2}`);
+    assert.match(lastReply(sock), /administradores/i);
+    assert.equal(kicks(sock).length, 0);
+});
+
+await test('un admin expulsa con .kick', async () => {
+    const sock = makeSock();
+    await send(sock, ADMIN, `.kick @${MEMBER2}`);
+    assert.deepEqual(kicks(sock), [{ jid: G1, jids: [MEMBER2], action: 'remove' }]);
+    assert.match(lastReply(sock), /expulsado/i);
+});
+
+await test('no se puede sancionar al bot ni a un admin', async () => {
+    const sock = makeSock();
+    await send(sock, ADMIN, `.kick @${BOT}`);
+    assert.match(lastReply(sock), /propio bot/i);
+    await send(sock, ADMIN, `.kick @${OWNER}`);
+    assert.match(lastReply(sock), /propietario/i);
+    assert.equal(kicks(sock).length, 0);
+});
+
+await test('.warn acumula y al llegar al límite expulsa', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1);
+    await send(sock, ADMIN, `.warn @${MEMBER} spam`);
+    assert.match(lastReply(sock), /\*1\/3\*/);
+    await send(sock, ADMIN, `.warn @${MEMBER} spam`);
+    assert.match(lastReply(sock), /\*2\/3\*/);
+    assert.equal(kicks(sock).length, 0);
+    await send(sock, ADMIN, `.warn @${MEMBER} spam`);
+    assert.equal(kicks(sock).length, 1);
+    assert.deepEqual(kicks(sock)[0]!.jids, [MEMBER]);
+});
+
+await test('.warns, .unwarn y .clearwarns', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1);
+    await send(sock, ADMIN, `.warn @${MEMBER}`);
+    await send(sock, ADMIN, `.warn @${MEMBER}`);
+    await send(sock, ADMIN, `.warns @${MEMBER}`);
+    assert.match(lastReply(sock), /\*2\/3\*/);
+    await send(sock, ADMIN, `.unwarn @${MEMBER}`);
+    await send(sock, ADMIN, `.warns @${MEMBER}`);
+    assert.match(lastReply(sock), /\*1\/3\*/);
+    await send(sock, ADMIN, `.clearwarns @${MEMBER}`);
+    await send(sock, ADMIN, `.warns @${MEMBER}`);
+    assert.match(lastReply(sock), /no tiene advertencias/i);
+
+    // Sin objetivo, .warns muestra las advertencias de quien escribe.
+    await send(sock, ADMIN, `.warn @${MEMBER}`);
+    await send(sock, MEMBER, '.warns');
+    assert.match(lastReply(sock), /\*1\/3\*/);
+    // Un miembro no puede ver las advertencias de otro.
+    await send(sock, MEMBER, `.warns @${MEMBER2}`);
+    assert.match(lastReply(sock), /Solo puedes ver tus propias advertencias/i);
+});
+
+await test('.ban y .unban', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1);
+    await send(sock, ADMIN, `.ban @${MEMBER2}`);
+    assert.equal(kicks(sock).length, 1);
+    assert.ok(db.group(G1).bans['59899444444'], 'no quedó registrado el baneo');
+    await send(sock, ADMIN, `.unban @${MEMBER2}`);
+    assert.equal(db.group(G1).bans['59899444444'], undefined);
+});
+
+await test('.mute silencia y el bot borra los mensajes del silenciado', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1);
+    await send(sock, ADMIN, `.mute @${MEMBER} 10m`);
+    assert.match(lastReply(sock), /silenciado/i);
+
+    const m = await smsg(sock, rawMessage(MEMBER, text('hola')));
+    await handler(sock, m);
+    assert.ok(deletedIds(sock).includes(m.id), 'no borró el mensaje del silenciado');
+
+    const adminMsg = await smsg(sock, rawMessage(ADMIN, text('hola')));
+    await handler(sock, adminMsg);
+    assert.ok(!deletedIds(sock).includes(adminMsg.id), 'borró el mensaje de un admin');
+});
+
+await test('un silencio temporal caduca con el planificador', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1);
+    await send(sock, ADMIN, `.mute @${MEMBER} 10m`);
+    assert.equal(Object.keys(db.group(G1).mutes).length, 1);
+    for (const mute of Object.values(db.group(G1).mutes)) mute.until = Date.now() - 1;
+    await runSchedulerTick(sock);
+    assert.equal(Object.keys(db.group(G1).mutes).length, 0);
+});
+
+await test('.unmute levanta el silencio', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1);
+    await send(sock, ADMIN, `.mute @${MEMBER} 10m`);
+    await send(sock, ADMIN, `.unmute @${MEMBER}`);
+    const m = await smsg(sock, rawMessage(MEMBER, text('hola de nuevo')));
+    await handler(sock, m);
+    assert.ok(!deletedIds(sock).includes(m.id));
+});
+
+await test('.antilink borra los enlaces de los miembros, no los de los admins', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1);
+    await send(sock, ADMIN, '.antilink on');
+    assert.match(lastReply(sock), /activado/i);
+
+    const link = await smsg(sock, rawMessage(MEMBER, text('mira https://ejemplo.com')));
+    await handler(sock, link);
+    assert.ok(deletedIds(sock).includes(link.id), 'no borró el enlace');
+
+    const adminLink = await smsg(sock, rawMessage(ADMIN, text('mira https://ejemplo.com')));
+    await handler(sock, adminLink);
+    assert.ok(!deletedIds(sock).includes(adminLink.id), 'borró el enlace de un admin');
+
+    await send(sock, ADMIN, '.antilink off');
+    const after = await smsg(sock, rawMessage(MEMBER, text('mira https://ejemplo.com')));
+    await handler(sock, after);
+    assert.ok(!deletedIds(sock).includes(after.id), 'borró el enlace con el anti desactivado');
+});
+
+await test('.antisticker y .antifoto bloquean multimedia', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1);
+    await send(sock, ADMIN, '.antisticker on');
+    await send(sock, ADMIN, '.antifoto on');
+
+    const sticker = await smsg(sock, rawMessage(MEMBER, { stickerMessage: { fileSha256: Buffer.from('s1'), mimetype: 'image/webp' } }));
+    await handler(sock, sticker);
+    assert.ok(deletedIds(sock).includes(sticker.id), 'no borró el sticker');
+
+    const photo = await smsg(sock, rawMessage(MEMBER, { imageMessage: { fileSha256: Buffer.from('i1'), mimetype: 'image/jpeg' } }));
+    await handler(sock, photo);
+    assert.ok(deletedIds(sock).includes(photo.id), 'no borró la foto');
+
+    const voice = await smsg(sock, rawMessage(MEMBER, { audioMessage: { ptt: true, mimetype: 'audio/ogg' } }));
+    await handler(sock, voice);
+    assert.ok(!deletedIds(sock).includes(voice.id), 'borró una nota de voz sin bloquearla');
+});
+
+await test('.anti muestra el estado de las protecciones', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1);
+    await send(sock, ADMIN, '.antilink on');
+    await send(sock, ADMIN, '.anti');
+    assert.match(lastReply(sock), /Anti-enlaces/i);
+});
+
+await test('.close, .open y .time controlan el grupo', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1);
+    await send(sock, ADMIN, '.close');
+    await send(sock, ADMIN, '.open');
+    await send(sock, ADMIN, '.time 1');
+    assert.deepEqual(sock.calls.settings.map((entry: any) => entry.setting), ['announcement', 'not_announcement', 'announcement']);
+    assert.ok(db.group(G1).closeUntil > Date.now());
+
+    db.group(G1).closeUntil = Date.now() - 1;
+    await runSchedulerTick(sock);
+    assert.equal(sock.calls.settings.at(-1).setting, 'not_announcement');
+    assert.equal(db.group(G1).closeUntil, 0);
+});
+
+await test('.clear borra los mensajes recientes', async () => {
+    const sock = makeSock();
+    clearMessageStore();
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i++) {
+        const m = await smsg(sock, rawMessage(MEMBER, text(`mensaje ${i}`)));
+        rememberMessage(m);
+        ids.push(m.id);
+    }
+    await send(sock, ADMIN, '.clear 2');
+    assert.deepEqual(deletedIds(sock), ids.slice(-2), 'debe borrar los dos últimos mensajes');
+});
+
+await test('.setadmin, .tagall, .id, .infogroup y .userinfo', async () => {
+    const sock = makeSock();
+    await send(sock, ADMIN, `.setadmin @${MEMBER}`);
+    assert.deepEqual(sock.calls.participants.at(-1), { jid: G1, jids: [MEMBER], action: 'promote' });
+    invalidateGroupMeta();
+
+    const before = sock.calls.sent.length;
+    await send(sock, ADMIN, '.tagall hola a todos');
+    const tagged = sock.calls.sent.slice(before).find((entry: any) => String(entry.content?.text || '').includes('hola a todos'));
+    assert.ok(tagged, 'no envió el tagall');
+    assert.equal(tagged.content.mentions.length, 5);
+
+    await send(sock, MEMBER, '.id');
+    assert.ok(lastReply(sock).includes(G1));
+    await send(sock, MEMBER, '.infogroup');
+    assert.match(lastReply(sock), /Grupo de Comandos/);
+    await send(sock, ADMIN, `.userinfo @${MEMBER}`);
+    assert.ok(lastReply(sock).includes('59899333333'));
+});
+
+await test('.report y .modlogs dejan registro', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1);
+    await send(sock, MEMBER, `.report @${MEMBER2} hace spam`);
+    await send(sock, ADMIN, `.modlogs @${MEMBER2}`);
+    assert.match(lastReply(sock), /Historial.*59899444444.*report/s);
+    await send(sock, ADMIN, '.logs');
+    assert.match(lastReply(sock), /registros|Registro/i);
+});
+
+await test('.setprefix, .setwelcome, .setgoodbye y .maintenance', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1);
+    resetSettings();
+    saveSettings({ owners: ['59899111111'] });
+    await send(sock, OWNER, '.setprefix !');
+    assert.equal(loadSettings().prefix, '!');
+    await send(sock, MEMBER, '!ping');
+    assert.match(replies(sock).at(-1) || '', /Pong/);
+    await send(sock, OWNER, '!setprefix .');
+    assert.equal(loadSettings().prefix, '.');
+
+    await send(sock, ADMIN, '.setwelcome Hola @user');
+    await send(sock, ADMIN, '.setgoodbye Chau @user');
+    assert.equal(db.group(G1).welcome, 'Hola @user');
+    assert.equal(db.group(G1).goodbye, 'Chau @user');
+
+    await send(sock, OWNER, '.maintenance on');
+    assert.equal(loadSettings().maintenance, true);
+    await send(sock, MEMBER, '!ping');
+    assert.match(lastReply(sock), /mantenimiento/i);
+    await send(sock, OWNER, '.maintenance off');
+    assert.equal(loadSettings().maintenance, false);
+    resetSettings();
+    saveSettings({ owners: ['59899111111'] });
+});
+
+await test('.maxwarn, .warnaction, .whitelist y .resetsettings', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1);
+    await send(sock, ADMIN, '.maxwarn 2');
+    assert.equal(db.group(G1).warnLimit, 2);
+    await send(sock, ADMIN, '.warnaction ban');
+    assert.equal(db.group(G1).warnAction, 'ban');
+    await send(sock, ADMIN, '.warnaction inventada');
+    assert.match(lastReply(sock), /kick|ban|mute|none/i);
+
+    await send(sock, ADMIN, `.whitelist @${MEMBER}`);
+    assert.ok(db.group(G1).whitelist['59899333333']);
+    const link = await smsg(sock, rawMessage(MEMBER, text('https://ejemplo.com')));
+    await send(sock, ADMIN, '.antilink on');
+    await handler(sock, link);
+    assert.ok(!deletedIds(sock).includes(link.id), 'un usuario en whitelist no debe ser tocado');
+
+    await send(sock, ADMIN, `.unwhitelist @${MEMBER}`);
+    assert.equal(db.group(G1).whitelist['59899333333'], undefined);
+
+    await send(sock, OWNER, '.resetsettings');
+    assert.equal(db.group(G1).warnLimit, loadSettings().defaults.warnLimit);
+});
+
+await test('.backup y .setlog', async () => {
+    const sock = makeSock();
+    await send(sock, OWNER, '.backup');
+    const backup = sock.calls.sent.find((entry: any) => entry.content?.document);
+    assert.ok(backup, 'no envió el archivo de copia de seguridad');
+    assert.match(backup.content.fileName, /^adminbot-backup-.*\.json$/);
+    assert.match(backup.content.caption, /Copia de seguridad/i);
+    const payload = JSON.parse(Buffer.from(backup.content.document).toString('utf8'));
+    assert.ok(payload.database && payload.settings, 'la copia no incluye la base de datos y los ajustes');
+    await send(sock, OWNER, '.setlog 1234567890@newsletter');
+    assert.equal(loadSettings().logChat.jid, '1234567890@newsletter');
+    await send(sock, OWNER, '.setlog off');
+    assert.equal(loadSettings().logChat.jid, '');
+});
+
+// ───────────────────────── 4. grupo de comandos → grupo administrado ─────────────────────────
+
+console.log('\nGrupo de comandos → grupo a administrar');
+
+await test('.setgroup elige por nombre el grupo a administrar', async () => {
+    const sock = makeSock();
+    resetSettings();
+    saveSettings({ owners: ['59899111111'] });
+    db.resetGroup(G1);
+    db.resetGroup(G2);
+
+    await send(sock, OWNER, '.setgroup');
+    const list = lastReply(sock);
+    assert.ok(list.includes('Grupo Administrado') && list.includes('Grupo de Comandos'), list);
+
+    await send(sock, OWNER, '.setgroup 1'); // orden alfabético: "Grupo Administrado" es el 1
+    const settings = loadSettings();
+    assert.equal(settings.groups.admin.jid, G2);
+    assert.equal(settings.groups.admin.name, 'Grupo Administrado');
+    assert.equal(settings.groups.command.jid, G1);
+    assert.equal(settings.groups.command.name, 'Grupo de Comandos');
+    assert.match(lastReply(sock), /se aplicarán en \*Grupo Administrado\*/);
+});
+
+await test('un miembro no puede usar .setgroup', async () => {
+    const sock = makeSock();
+    await send(sock, ADMIN, '.setgroup 1');
+    assert.match(lastReply(sock), /dueño/i);
+});
+
+await test('.tagall escrito en el grupo de comandos se aplica en el administrado', async () => {
+    const sock = makeSock();
+    await send(sock, ADMIN, '.tagall aviso');
+    const tagged = sock.calls.sent.find((entry: any) => String(entry.content?.text || '').includes('aviso'));
+    assert.equal(tagged.jid, G2, 'el tagall no fue al grupo administrado');
+    assert.match(lastReply(sock), /Se mencionaron \*5\* miembros en \*Grupo Administrado\*/);
+});
+
+await test('.kick escrito en el grupo de comandos expulsa en el administrado', async () => {
+    const sock = makeSock();
+    await send(sock, ADMIN, `.kick @${MEMBER2}`);
+    assert.deepEqual(kicks(sock), [{ jid: G2, jids: [MEMBER2], action: 'remove' }]);
+    assert.match(lastReply(sock), /Aplicado en \*Grupo Administrado\*/);
+});
+
+await test('.locks bloquea el sticker en el grupo administrado', async () => {
+    const sock = makeSock();
+    db.resetGroup(G2);
+    const sha = Buffer.from('sticker-bloqueado');
+
+    const quote = {
+        extendedTextMessage: {
+            text: '.locks',
+            contextInfo: {
+                stanzaId: 'st-1',
+                participant: MEMBER,
+                quotedMessage: { stickerMessage: { fileSha256: sha, mimetype: 'image/webp' } }
+            }
+        }
+    };
+    const cmd = await smsg(sock, rawMessage(ADMIN, quote, G1));
+    await handler(sock, cmd);
+    assert.match(lastReply(sock), /Aplicado en \*Grupo Administrado\*/);
+    assert.equal(Object.keys(db.group(G2).lockedStickers).length, 1);
+    assert.equal(Object.keys(db.group(G1).lockedStickers).length, 0);
+
+    const stickerInAdmin = await smsg(sock, rawMessage(MEMBER, { stickerMessage: { fileSha256: sha, mimetype: 'image/webp' } }, G2));
+    await handler(sock, stickerInAdmin);
+    assert.ok(deletedIds(sock).includes(stickerInAdmin.id), 'no borró el sticker en el grupo administrado');
+
+    const other = await smsg(sock, rawMessage(MEMBER, { stickerMessage: { fileSha256: Buffer.from('otro'), mimetype: 'image/webp' } }, G2));
+    await handler(sock, other);
+    assert.ok(!deletedIds(sock).includes(other.id), 'borró un sticker que no estaba bloqueado');
+});
+
+await test('.unlocks desbloquea el sticker', async () => {
+    const sock = makeSock();
+    const sha = Buffer.from('sticker-bloqueado');
+    const quote = {
+        extendedTextMessage: {
+            text: '.unlocks',
+            contextInfo: {
+                stanzaId: 'st-1',
+                participant: MEMBER,
+                quotedMessage: { stickerMessage: { fileSha256: sha, mimetype: 'image/webp' } }
+            }
+        }
+    };
+    const cmd = await smsg(sock, rawMessage(ADMIN, quote, G1));
+    await handler(sock, cmd);
+    assert.equal(Object.keys(db.group(G2).lockedStickers).length, 0);
+
+    const sticker = await smsg(sock, rawMessage(MEMBER, { stickerMessage: { fileSha256: sha, mimetype: 'image/webp' } }, G2));
+    await handler(sock, sticker);
+    assert.ok(!deletedIds(sock).includes(sticker.id));
+});
+
+await test('en el chat privado del bot se administra el grupo elegido', async () => {
+    const sock = makeSock();
+    await send(sock, OWNER, `.warn @${MEMBER} desde el privado`, '59899000000@s.whatsapp.net');
+    assert.equal(db.group(G2).warns['59899333333']?.length, 1);
+    assert.match(lastReply(sock), /Aplicado en \*Grupo Administrado\*/);
+});
+
+await test('.setgroup off devuelve todo a cada grupo', async () => {
+    const sock = makeSock();
+    await send(sock, OWNER, '.setgroup off');
+    assert.equal(loadSettings().groups.admin.jid, '');
+    await send(sock, ADMIN, `.kick @${MEMBER2}`);
+    assert.equal(kicks(sock).at(-1)!.jid, G1);
+    resetSettings();
+    saveSettings({ owners: ['59899111111'] });
+});
+
+// ───────────────────────── 5. eventos de grupo ─────────────────────────
+
+console.log('\nEventos de grupo');
+
+await test('bienvenida y despedida al entrar y salir', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1);
+    db.group(G1).welcome = 'Hola @user, bienvenido a @group';
+    db.group(G1).goodbye = 'Chau @user';
+
+    await onParticipantsUpdate(sock, { id: G1, participants: [MEMBER], action: 'add' });
+    assert.equal(replies(sock).at(-1), 'Hola @59899333333, bienvenido a Grupo de Comandos');
+
+    await onParticipantsUpdate(sock, { id: G1, participants: [MEMBER], action: 'remove' });
+    assert.equal(replies(sock).at(-1), 'Chau @59899333333');
+});
+
+await test('un baneado que vuelve a entrar es expulsado', async () => {
+    const sock = makeSock();
+    db.resetGroup(G1);
+    db.group(G1).bans['59899333333'] = { by: '59899222222', byName: 'Admin', reason: 'spam', at: Date.now(), until: 0 };
+    await onParticipantsUpdate(sock, { id: G1, participants: [MEMBER], action: 'add' });
+    assert.deepEqual(kicks(sock), [{ jid: G1, jids: [MEMBER], action: 'remove' }]);
+    assert.match(lastReply(sock), /baneado/i);
+});
+
+// ───────────────────────── cierre ─────────────────────────
+
+db.flush?.();
+try {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+} catch {}
+
+console.log(`\n${passed} pruebas correctas, ${failures.length} fallidas.`);
+if (failures.length) {
+    console.log('Fallaron:\n  - ' + failures.join('\n  - '));
+    process.exit(1);
+}
