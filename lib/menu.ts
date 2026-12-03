@@ -30,7 +30,7 @@ export const CATEGORIES: Category[] = [
         id: 'anti',
         title: 'Anti',
         icon: '🛡️',
-        order: ['anti', 'antilink', 'antispam', 'antiflood', 'antibot', 'antitag']
+        order: ['anti', 'antilink', 'antispam', 'antiflood', 'antibot', 'antitag', 'antipalabra', 'addpalabra', 'delpalabra']
     },
     {
         id: 'bloqueadores',

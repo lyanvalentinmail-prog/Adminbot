@@ -10,7 +10,29 @@ import { candidateKeys, digits, extractMentions, isBotUser, normalizeJid } from 
 
 const silentLogger = P({ level: 'silent' }) as any;
 
-export const unwrapContent = (message: any): any => normalizeMessageContent(message) || null;
+/** Normaliza los envoltorios de Baileys y el envoltorio oficial de stickers Lottie. */
+export function unwrapContent(message: any): any {
+    let content = message;
+    // Baileys 7 no desenvuelve lottieStickerMessage. Limitar la profundidad
+    // evita ciclos o mensajes malformados y permite envoltorios anidados.
+    for (let i = 0; i < 10 && content; i++) {
+        const normalized = normalizeMessageContent(content);
+        if (!normalized) return null;
+        const lottie = normalized.lottieStickerMessage?.message;
+        if (!lottie || lottie === normalized) return normalized;
+        content = lottie;
+    }
+    return content || null;
+}
+
+/** Si un mensaje combina sticker y audio, el sticker tiene prioridad para moderación. */
+function contentType(content: any): string {
+    if (content?.stickerMessage) return 'stickerMessage';
+    if (content?.stickerPackMessage) return 'stickerPackMessage';
+    // Algunos emisores pueden enviar el envoltorio sin contenido decodificado.
+    if (content?.lottieStickerMessage) return 'lottieStickerMessage';
+    return getContentType(content) || '';
+}
 
 /** Tipo de multimedia normalizado de un mensaje. */
 export function mediaTypeOf(content: any, type: string): string | null {
@@ -25,6 +47,7 @@ export function mediaTypeOf(content: any, type: string): string | null {
             return content?.audioMessage?.ptt ? 'voice' : 'audio';
         case 'stickerMessage':
         case 'stickerPackMessage':
+        case 'lottieStickerMessage':
             return 'sticker';
         case 'documentMessage':
             return 'document';
@@ -94,7 +117,7 @@ function serializeQuoted(sock: any, m: any, contextInfo: any): any | null {
     const quotedContent = unwrapContent(contextInfo?.quotedMessage);
     if (!quotedContent) return null;
 
-    const type = getContentType(quotedContent) || '';
+    const type = contentType(quotedContent);
     const participant = String(contextInfo.participant || '');
     const fromMe = participant ? isBotUser(sock, candidateKeys([participant])) : false;
     const key = {
@@ -128,7 +151,7 @@ export async function smsg(sock: any, raw: any): Promise<any | null> {
 
     const content = unwrapContent(raw.message);
     if (!content) return null;
-    const type = getContentType(content) || '';
+    const type = contentType(content);
     if (!type) return null;
 
     const chat = normalizeJid(key.remoteJid);

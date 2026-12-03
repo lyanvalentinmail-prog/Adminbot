@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DATABASE_DIR, loadSettings } from './settings.ts';
 import type { WarnAction } from './settings.ts';
+import { MAX_BLOCKED_WORDS, parseBlockedWord } from './words.ts';
 
 /**
  * Base de datos de AdminBot: un único archivo JSON (`database/db.json`) con
@@ -11,10 +12,10 @@ import type { WarnAction } from './settings.ts';
  * temporal y renombra) para que el archivo nunca quede a medias.
  */
 
-export type AntiKey = 'antilink' | 'antispam' | 'antiflood' | 'antibot' | 'antitag';
+export type AntiKey = 'antilink' | 'antispam' | 'antiflood' | 'antibot' | 'antitag' | 'antipalabra';
 export type BlockKey = 'sticker' | 'gif' | 'photo' | 'video' | 'audio' | 'document' | 'voice';
 
-export const ANTI_KEYS: AntiKey[] = ['antilink', 'antispam', 'antiflood', 'antibot', 'antitag'];
+export const ANTI_KEYS: AntiKey[] = ['antilink', 'antispam', 'antiflood', 'antibot', 'antitag', 'antipalabra'];
 export const BLOCK_KEYS: BlockKey[] = ['sticker', 'gif', 'photo', 'video', 'audio', 'document', 'voice'];
 
 export interface WarnEntry {
@@ -65,6 +66,8 @@ export interface GroupData {
     antispamLimit: number;
     antifloodLimit: number;
     anti: Record<AntiKey, boolean>;
+    /** Palabras prohibidas normalizadas para este grupo. */
+    blockedWords: string[];
     block: Record<BlockKey, boolean>;
     /** Sticker bloqueados con .locks: hash SHA-256 → datos. */
     lockedStickers: Record<string, LockedSticker>;
@@ -119,7 +122,8 @@ function defaultGroup(id: string, name = ''): GroupData {
         warnAction: defaults.warnAction,
         antispamLimit: defaults.antispamLimit,
         antifloodLimit: defaults.antifloodLimit,
-        anti: { antilink: false, antispam: false, antiflood: false, antibot: false, antitag: false },
+        anti: { antilink: false, antispam: false, antiflood: false, antibot: false, antitag: false, antipalabra: false },
+        blockedWords: [],
         block: {
             sticker: false,
             gif: false,
@@ -153,6 +157,9 @@ function normalizeGroup(raw: any, id: string): GroupData {
         ...raw,
         id,
         anti: { ...base.anti, ...(raw.anti || {}) },
+        blockedWords: Array.isArray(raw.blockedWords)
+            ? Array.from(new Set<string>(raw.blockedWords.map(parseBlockedWord).filter((word: string | null): word is string => Boolean(word)))).slice(0, MAX_BLOCKED_WORDS)
+            : [],
         block: { ...base.block, ...(raw.block || {}) },
         lockedStickers: raw.lockedStickers && typeof raw.lockedStickers === 'object' ? raw.lockedStickers : {},
         whitelist: raw.whitelist && typeof raw.whitelist === 'object' ? raw.whitelist : {},

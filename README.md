@@ -98,6 +98,11 @@ El prefijo por defecto es `.` (se cambia en Personalizar bot › Prefijo o con `
 | `.antiflood` | `on/off` |
 | `.antibot` | `on/off` |
 | `.antitag` | `on/off` |
+| `.antipalabra` | `on/off`: borra mensajes que contienen palabras prohibidas. |
+| `.addpalabra` | `<palabra>` para añadirla; sin argumentos muestra la lista. |
+| `.delpalabra` | `<palabra>` para quitarla de la lista. |
+
+Ejemplo: `.addpalabra ejemplo` y `.antipalabra on`. Se borra el mensaje completo cuando incluye la palabra como palabra completa (también en pies de foto o video); no distingue mayúsculas ni tildes, pero sí la `ñ`. La lista es por grupo y solo pueden modificarla los administradores. Los administradores, dueños y usuarios en whitelist están exentos. El bot necesita ser administrador para borrar mensajes.
 
 ### Bloqueadores
 | Comando | Uso |
@@ -111,6 +116,8 @@ El prefijo por defecto es `.` (se cambia en Personalizar bot › Prefijo o con `
 | `.antivoice` | `on/off` |
 | `.locks` | sin cita bloquea stickers, GIF, fotos, videos, audios, notas de voz y documentos; citando un sticker bloquea solo ese sticker. `.locks lista` muestra los stickers individuales. |
 | `.unlocks` | sin cita desactiva todos los bloqueadores multimedia y borra la lista de stickers individuales; citando un sticker desbloquea solo ese sticker. |
+
+`.antisticker on` y `.locks` reconocen también stickers Lottie y mensajes que contienen tanto un sticker como audio. Los audios o notas de voz enviados como mensajes separados no se consideran stickers: usa `.antiaudio on` y `.antivoice on`, o `.locks` para bloquear toda la multimedia. No se ha comprobado con un sticker con sonido real; su representación puede variar según WhatsApp y Baileys.
 
 Al activar un anti o bloqueo, el bot también intenta borrar los mensajes que coinciden en el **historial disponible** del grupo administrado. Conserva en memoria hasta 300 mensajes por chat, recibidos mientras está conectado o entregados por la sincronización de WhatsApp; el historial no persiste al reiniciar y no puede recuperar lo que WhatsApp no entregue. La respuesta indica solicitudes enviadas y fallos, no una confirmación de que todos los participantes dejaron de ver el mensaje: WhatsApp puede limitar el borrado de mensajes antiguos. El bot necesita ser administrador. Los administradores, dueños y usuarios en whitelist están exentos; la revisión de historial no expulsa ni silencia retroactivamente.
 

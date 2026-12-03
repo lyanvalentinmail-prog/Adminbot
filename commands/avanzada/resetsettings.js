@@ -15,7 +15,7 @@ export default {
     if (!CONFIRM_WORDS.includes(arg)) {
       return ctx.reply(
         `⚠️ *Restablecer configuración de ${ctx.group.name}*\n` +
-          `› Se borrarán las protecciones, bloqueadores, stickers bloqueados, whitelist, baneos, silencios, advertencias, bienvenida, despedida y registros.\n\n` +
+          `› Se borrarán las protecciones, palabras prohibidas, bloqueadores, stickers bloqueados, whitelist, baneos, silencios, advertencias, bienvenida, despedida y registros.\n\n` +
           `✎ Confirma con *${ctx.usedPrefix}resetsettings confirmar*`
       );
     }
