@@ -1,0 +1,13 @@
+# Dependencias
+node_modules/
+
+# Datos del bot (no se suben al repositorio)
+sessions/
+database/
+tmp/
+settings.json
+*.log
+
+# Herramientas
+tsconfig.tsbuildinfo
+.DS_Store
